@@ -1,3 +1,4 @@
+import asyncio
 import shutil
 import subprocess
 from pathlib import Path
@@ -234,14 +235,26 @@ async def test_client_does_not_retry_rejected_requests(monkeypatch):
     assert len(endpoint.calls) == 1
 
 
-async def test_client_retries_an_attempt_that_times_out(monkeypatch):
-    ok = {"ok": True, "status": 200, "response": RESPONSE}
-    client, endpoint = _client_with(monkeypatch, [TimeoutError(), ok])
+async def test_client_retries_an_attempt_that_stalls(monkeypatch):
+    class StallsOnce(FakeEndpoint):
+        async def request(self, route, payload, cost, timeout):
+            if not self.calls:
+                self.calls.append({"timeout": timeout})
+                await asyncio.sleep(3600)
+            return await super().request(route, payload, cost, timeout)
 
+    monkeypatch.setattr(whisper, "RETRY_BACKOFF_S", 0)
+    client = WhisperClient(
+        WhisperSettings(**(SETTINGS.__dict__ | {"request_timeout_s": 0.3}))
+    )
+    endpoint = StallsOnce([{"ok": True, "status": 200, "response": RESPONSE}])
+    client._endpoint = endpoint
+
+    # The first attempt is cut off at its share of the deadline (0.1 s), which
+    # leaves time for a second.
     assert await client.transcribe(b"audio", 3.0) == RESPONSE
-    # Each attempt gets a share of the budget, so a timed-out one leaves time
-    # for a retry.
-    assert [c["timeout"] for c in endpoint.calls] == [10.0, 10.0]
+    assert len(endpoint.calls) == 2
+    assert endpoint.calls[0]["timeout"] == pytest.approx(0.1, abs=0.02)
 
 
 @needs_ffmpeg

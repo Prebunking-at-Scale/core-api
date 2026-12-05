@@ -29,9 +29,10 @@ class WhisperSettings:
     # with audio-transcriber and capped at two workers.
     max_speed: float
     # Deadline for one transcription, covering routing, waiting for a worker and
-    # every retry. Each of the ATTEMPTS gets an equal share: the vast.ai SDK
-    # retries 408, 429 and 5xx itself until its timeout, so without a per-attempt
-    # share it would use the whole budget and leave nothing for a retry.
+    # every retry. Each attempt gets an equal share of what is left: the vast.ai
+    # SDK retries 408, 429 and 5xx itself and waits up to 600 s on a stalled
+    # worker, so without a per-attempt limit one attempt would use the whole
+    # budget and leave nothing for a retry.
     request_timeout_s: float
     # Longer audio is not sent: its base64 body would be too large for one
     # request. PAS videos are almost all under 10 minutes.
@@ -81,15 +82,20 @@ class WhisperClient:
             "audio_base64": base64.b64encode(audio).decode(),
             "duration_s": duration_s,
         }
-        return await asyncio.wait_for(
-            self._request(payload, cost=duration_s),
-            timeout=self._settings.request_timeout_s,
-        )
+        return await self._request(payload, cost=duration_s)
 
     async def _request(self, payload: dict[str, Any], cost: float) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._settings.request_timeout_s
         for attempt in range(1, ATTEMPTS + 1):
+            backoffs_left = sum(RETRY_BACKOFF_S * a for a in range(attempt, ATTEMPTS))
+            share = (deadline - loop.time() - backoffs_left) / (ATTEMPTS - attempt + 1)
             try:
-                return await self._attempt(payload, cost)
+                if share <= 0:
+                    raise TimeoutError("whisper request deadline passed")
+                return await asyncio.wait_for(
+                    self._attempt(payload, cost, share), timeout=share
+                )
             except Exception as exc:
                 if attempt == ATTEMPTS or not getattr(exc, "retryable", True):
                     raise
@@ -102,13 +108,12 @@ class WhisperClient:
                 await asyncio.sleep(RETRY_BACKOFF_S * attempt)
         raise AssertionError("unreachable: the last attempt returns or raises")
 
-    async def _attempt(self, payload: dict[str, Any], cost: float) -> dict[str, Any]:
+    async def _attempt(
+        self, payload: dict[str, Any], cost: float, timeout: float
+    ) -> dict[str, Any]:
         endpoint = await self._ensure_endpoint()
         result = await endpoint.request(
-            "/transcribe",
-            payload,
-            cost=cost,
-            timeout=self._settings.request_timeout_s / ATTEMPTS,
+            "/transcribe", payload, cost=cost, timeout=timeout
         )
         # The SDK returns some non-2xx responses instead of raising. Without this
         # check an error body, which has no segments, would read as "no speech".
