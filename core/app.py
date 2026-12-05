@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 from litestar import Litestar, Router, get
@@ -12,6 +13,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from core import config, email
 from core.alerts.controller import AlertController
+from core.analysis import transcription
 from core.auth import dependencies, middleware
 from core.auth.controller import AuthController
 from core.auth.service import AuthService
@@ -59,6 +61,10 @@ async def setup_db(app: Litestar) -> None:
 
 async def shutdown_db(app: Litestar) -> None:
     await app.state.connection_pool.close()
+
+
+def configure_transcription() -> None:
+    transcription.configure(os.environ["TRANSCRIPTION_BACKEND"])
 
 
 async def perform_migrations(app: Litestar) -> None:
@@ -128,6 +134,7 @@ app: Litestar = Litestar(
         api_router,
     ],
     on_startup=[
+        configure_transcription,
         setup_db,
         perform_migrations,
     ],
@@ -141,6 +148,7 @@ app: Litestar = Litestar(
     },
     on_shutdown=[
         shutdown_db,
+        transcription.close,
     ],
     plugins=[
         StructlogPlugin(),

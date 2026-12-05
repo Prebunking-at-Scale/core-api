@@ -6,7 +6,7 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 # runtime dependencies
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends git; \
+    apt-get install -y --no-install-recommends git ffmpeg; \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
