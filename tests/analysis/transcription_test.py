@@ -155,6 +155,7 @@ async def test_long_audio_is_skipped(tmp_path, use_whisper, monkeypatch):
     line = _outcome_line(logs)
     assert line["outcome"] == "skipped"
     assert line["reason"] == "too_long"
+    assert line["audio_s"] == pytest.approx(3.0, abs=0.1)
     assert line["log_level"] == "warning"
 
 
@@ -184,17 +185,22 @@ def test_configure_whisper_needs_its_settings(monkeypatch):
 
 
 class FakeEndpoint:
-    def __init__(self, results: list[dict[str, Any]]) -> None:
+    def __init__(self, results: list[dict[str, Any] | Exception]) -> None:
         self.results = results
         self.calls: list[dict[str, Any]] = []
 
     async def request(self, route, payload, cost, timeout):
-        self.calls.append({"route": route, "payload": payload, "cost": cost})
-        return self.results.pop(0)
+        self.calls.append(
+            {"route": route, "payload": payload, "cost": cost, "timeout": timeout}
+        )
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 def _client_with(
-    monkeypatch, results: list[dict[str, Any]]
+    monkeypatch, results: list[dict[str, Any] | Exception]
 ) -> tuple[WhisperClient, FakeEndpoint]:
     monkeypatch.setattr(whisper, "RETRY_BACKOFF_S", 0)
     client = WhisperClient(SETTINGS)
@@ -203,10 +209,12 @@ def _client_with(
     return client, endpoint
 
 
-async def test_client_retries_server_errors(monkeypatch):
+async def test_client_retries_unauthorised_worker(monkeypatch):
+    # The SDK retries 5xx itself; a 401 comes back to us and is worth a retry,
+    # which is routed to another worker.
     ok = {"ok": True, "status": 200, "response": RESPONSE}
     client, endpoint = _client_with(
-        monkeypatch, [{"ok": False, "status": 503, "text": "busy"}, ok]
+        monkeypatch, [{"ok": False, "status": 401, "text": "bad signature"}, ok]
     )
 
     assert await client.transcribe(b"audio", 3.0) == RESPONSE
@@ -224,3 +232,34 @@ async def test_client_does_not_retry_rejected_requests(monkeypatch):
     with pytest.raises(whisper.TranscriptionError):
         await client.transcribe(b"audio", 3.0)
     assert len(endpoint.calls) == 1
+
+
+async def test_client_retries_an_attempt_that_times_out(monkeypatch):
+    ok = {"ok": True, "status": 200, "response": RESPONSE}
+    client, endpoint = _client_with(monkeypatch, [TimeoutError(), ok])
+
+    assert await client.transcribe(b"audio", 3.0) == RESPONSE
+    # Each attempt gets a share of the budget, so a timed-out one leaves time
+    # for a retry.
+    assert [c["timeout"] for c in endpoint.calls] == [10.0, 10.0]
+
+
+@needs_ffmpeg
+async def test_pacing_holds_the_slot_but_not_the_caller(
+    tmp_path, use_whisper, monkeypatch
+):
+    use_whisper(RESPONSE)
+    monkeypatch.setattr(
+        transcription,
+        "_whisper_settings",
+        WhisperSettings(**(SETTINGS.__dict__ | {"max_speed": 0.01})),
+    )
+    source = _lavfi(tmp_path, "clip.mp4", "sine=frequency=440")
+
+    started = transcription.time.monotonic()
+    sentences = await transcription.transcribe(_video(source))
+
+    assert sentences
+    assert transcription.time.monotonic() - started < 30
+    assert transcription._whisper_slots is not None
+    assert transcription._whisper_slots.locked()

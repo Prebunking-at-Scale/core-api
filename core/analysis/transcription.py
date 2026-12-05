@@ -46,10 +46,11 @@ class Outcome(StrEnum):
 class _Skip(Exception):
     """Ends a transcription early with an outcome that is not a failure."""
 
-    def __init__(self, outcome: Outcome, reason: str) -> None:
+    def __init__(self, outcome: Outcome, reason: str, **fields: Any) -> None:
         super().__init__(reason)
         self.outcome = outcome
         self.reason = reason
+        self.fields = fields
 
 
 _backend: Backend | None = None
@@ -92,7 +93,7 @@ async def transcribe(video: Video) -> list[Sentence] | None:
         else:
             sentences = await genai.generate_transcript(_video_uri(video))
     except _Skip as skip:
-        _log(skip.outcome, started, fields, reason=skip.reason)
+        _log(skip.outcome, started, fields | skip.fields, reason=skip.reason)
         return [] if skip.outcome is Outcome.NO_SPEECH else None
     except Exception as exc:
         _log(
@@ -112,9 +113,8 @@ async def transcribe(video: Video) -> list[Sentence] | None:
 def _log(
     outcome: Outcome, started: float, fields: dict[str, Any], **extra: Any
 ) -> None:
-    # Failed and skipped videos get no transcript and are not retried. Skips are
-    # warnings: most are known gaps (files missing from the bucket, very long
-    # videos) that would flood Error Reporting.
+    # Skips are warnings: they are known gaps (files missing from the bucket,
+    # very long videos), not faults in this code.
     log = {
         Outcome.FAILED: logger.error,
         Outcome.SKIPPED: logger.warning,
@@ -136,26 +136,36 @@ def _video_uri(video: Video) -> str:
 
 async def _transcribe_whisper(video: Video, fields: dict[str, Any]) -> list[Sentence]:
     assert _whisper_client and _whisper_slots and _whisper_settings
+    slots, settings = _whisper_slots, _whisper_settings
     queued = time.monotonic()
-    async with _whisper_slots:
-        acquired = time.monotonic()
-        fields["queue_wait_s"] = round(acquired - queued, 3)
+    await slots.acquire()
+    acquired = time.monotonic()
+    fields["queue_wait_s"] = round(acquired - queued, 3)
+    audio_s = 0.0
+    try:
         with tempfile.TemporaryDirectory(prefix="transcribe-") as tmp:
-            opus, audio_s = await _extract_audio(video, Path(tmp))
+            opus, audio_s = await _extract_audio(video, Path(tmp), settings.max_audio_s)
             fields["audio_s"] = round(audio_s, 3)
             fields["audio_bytes"] = opus.stat().st_size
-            if audio_s > _whisper_settings.max_audio_s:
-                raise _Skip(Outcome.SKIPPED, "too_long")
             request_started = time.monotonic()
             response = await _whisper_client.transcribe(opus.read_bytes(), audio_s)
             fields["request_s"] = round(time.monotonic() - request_started, 3)
-        held = time.monotonic() - acquired
-        await asyncio.sleep(max(0.0, audio_s / _whisper_settings.max_speed - held))
+    finally:
+        # Pacing: the slot stays taken until audio_s / max_speed seconds after it
+        # was acquired, but the caller does not wait for that, so the transcript
+        # is stored straight away.
+        delay = audio_s / settings.max_speed - (time.monotonic() - acquired)
+        if delay > 0:
+            asyncio.get_running_loop().call_later(delay, slots.release)
+        else:
+            slots.release()
 
     return _to_sentences(response, fields)
 
 
-async def _extract_audio(video: Video, tmp: Path) -> tuple[Path, float]:
+async def _extract_audio(
+    video: Video, tmp: Path, max_audio_s: float
+) -> tuple[Path, float]:
     opus = tmp / "audio.ogg"
     if VIDEO_STORAGE_BUCKET_NAME == "local":
         source = video.source_url
@@ -169,9 +179,11 @@ async def _extract_audio(video: Video, tmp: Path) -> tuple[Path, float]:
             raise _Skip(Outcome.SKIPPED, "video_not_found")
         source = str(source_path)
     try:
-        audio_s = await audio.extract_opus(source, opus)
+        audio_s = await audio.extract_opus(source, opus, max_audio_s)
     except audio.NoAudioError:
         raise _Skip(Outcome.NO_SPEECH, "no_audio_stream")
+    except audio.AudioTooLongError as exc:
+        raise _Skip(Outcome.SKIPPED, "too_long", audio_s=round(exc.duration_s, 3))
     return opus, audio_s
 
 

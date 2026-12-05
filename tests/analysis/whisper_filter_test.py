@@ -17,6 +17,7 @@ def _texts(segments: list[Segment]) -> list[str]:
         "I'm a woman, " * 40,
         "nekaj " * 80 + "ne",
         "Subtitles by the Amara.org community",
+        "Merya'nın Kastelörizi'nin " + "her zaman, " * 30,
     ],
 )
 def test_drops_segment_that_is_only_a_hallucination(text):
@@ -34,11 +35,6 @@ def test_cuts_loop_to_one_copy_and_keeps_words_around_it():
         "Bu bağlamda ciddi bir tehdit var, her zaman, "
         "ancak bir savaş noktasına taşımak istiyorlar."
     ]
-
-
-def test_drops_segment_that_is_mostly_loop():
-    text = "Merya'nın Kastelörizi'nin " + "her zaman, " * 30
-    assert clean_segments([Segment(0.0, text)]) == []
 
 
 def test_keeps_speech_after_an_opening_loop():
@@ -126,3 +122,28 @@ def test_to_sentences_joins_segments_until_sentence_end():
 def test_to_sentences_splits_unpunctuated_text():
     segments = [Segment(float(i), "la " * 50) for i in range(4)]
     assert len(to_sentences(segments)) == 2
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Lock her up, " * 5, "Lock her up,"),
+        ("Stop the boats! " * 8, "Stop the boats!"),
+    ],
+)
+def test_chant_is_cut_to_one_copy_not_dropped(text, expected):
+    assert _texts(clean_segments([Segment(0.0, text)])) == [expected]
+
+
+def test_stretched_word_is_removed_and_the_rest_kept():
+    text = "And he scores, Goooooooooool! What a strike by the captain."
+    assert _texts(clean_segments([Segment(0.0, text)])) == [
+        "And he scores, What a strike by the captain."
+    ]
+
+
+def test_credit_sentence_is_removed_and_the_rest_kept():
+    text = "Subtitles by Amara.org community. The minister said taxes would rise."
+    assert _texts(clean_segments([Segment(0.0, text)])) == [
+        "The minister said taxes would rise."
+    ]

@@ -28,8 +28,10 @@ class WhisperSettings:
     # drains at a bounded rate instead of filling the endpoint, which is shared
     # with audio-transcriber and capped at two workers.
     max_speed: float
-    # Deadline for one request, covering routing, waiting for a worker and every
-    # retry. The vast.ai SDK otherwise retries a failing worker forever.
+    # Deadline for one transcription, covering routing, waiting for a worker and
+    # every retry. Each of the ATTEMPTS gets an equal share: the vast.ai SDK
+    # retries 408, 429 and 5xx itself until its timeout, so without a per-attempt
+    # share it would use the whole budget and leave nothing for a retry.
     request_timeout_s: float
     # Longer audio is not sent: its base64 body would be too large for one
     # request. PAS videos are almost all under 10 minutes.
@@ -106,18 +108,17 @@ class WhisperClient:
             "/transcribe",
             payload,
             cost=cost,
-            timeout=self._settings.request_timeout_s,
+            timeout=self._settings.request_timeout_s / ATTEMPTS,
         )
-        # The SDK returns non-2xx responses instead of raising. Without this check
-        # an error body, which has no segments, would read as "no speech".
+        # The SDK returns some non-2xx responses instead of raising. Without this
+        # check an error body, which has no segments, would read as "no speech".
         if not result.get("ok"):
             status = result.get("status")
             raise TranscriptionError(
                 f"whisper endpoint returned {status}: {str(result.get('text', ''))[:500]}",
-                # 5xx and transport failures may pass on another worker. A 4xx means
-                # the engine rejected the request, except 401: a worker whose route
-                # signature does not verify rejects everything, and a retry is routed
-                # to a different worker.
+                # A 4xx means the engine rejected the request, except 401: a worker
+                # whose route signature does not verify rejects everything, and a
+                # retry is routed to a different worker.
                 retryable=not isinstance(status, int) or status >= 500 or status == 401,
             )
         return cast(dict[str, Any], result["response"])
@@ -131,10 +132,15 @@ class WhisperClient:
 
                 serverless = Serverless(api_key=self._settings.api_key)
                 await serverless.__aenter__()
+                try:
+                    endpoint = await serverless.get_endpoint(
+                        name=self._settings.endpoint
+                    )
+                except BaseException:
+                    await serverless.__aexit__(None, None, None)
+                    raise
                 self._serverless = serverless
-                self._endpoint = await serverless.get_endpoint(
-                    name=self._settings.endpoint
-                )
+                self._endpoint = endpoint
         return self._endpoint
 
     async def close(self) -> None:

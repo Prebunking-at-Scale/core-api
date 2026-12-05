@@ -14,6 +14,10 @@ from google.cloud import storage
 
 OPUS_BITRATE = "24k"
 
+# ffmpeg and ffprobe are killed after this long. Encoding a 30-minute file takes
+# a few seconds; a hung process would otherwise hold the transcription slot.
+SUBPROCESS_TIMEOUT_S = 300.0
+
 _storage_client: storage.Client | None = None
 
 
@@ -27,6 +31,12 @@ class NoAudioError(Exception):
 
 class AudioExtractionError(Exception):
     """ffmpeg or ffprobe failed on the file."""
+
+
+class AudioTooLongError(Exception):
+    def __init__(self, duration_s: float) -> None:
+        super().__init__(f"audio is {duration_s:.0f} s long")
+        self.duration_s = duration_s
 
 
 def _client() -> storage.Client:
@@ -56,10 +66,20 @@ async def _run(*args: str) -> bytes:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await proc.communicate()
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=SUBPROCESS_TIMEOUT_S
+        )
+    except BaseException:
+        # Timed out or cancelled: don't leave the child running.
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        raise
     if proc.returncode != 0:
+        message = stderr.decode(errors="replace")[-500:]
         raise AudioExtractionError(
-            f"{args[0]} exited with {proc.returncode}: {stderr.decode()[-500:]}"
+            f"{args[0]} exited with {proc.returncode}: {message}"
         )
     return stdout
 
@@ -80,14 +100,25 @@ async def _probe(source: str) -> dict:
     return json.loads(out)
 
 
-async def extract_opus(source: str, dest: Path) -> float:
+def _duration(probe: dict) -> float | None:
+    duration = probe.get("format", {}).get("duration")
+    return None if duration is None else float(duration)
+
+
+async def extract_opus(source: str, dest: Path, max_s: float) -> float:
     """Write the audio of `source` (a path or URL) to `dest` as Ogg Opus.
 
     Returns the audio's duration in seconds. Raises NoAudioError when the file
-    has no audio stream.
+    has no audio stream, and AudioTooLongError when it is longer than `max_s`.
     """
-    if not (await _probe(source)).get("streams"):
+    probe = await _probe(source)
+    if not probe.get("streams"):
         raise NoAudioError(f"{source} has no audio stream")
+    # Checked before encoding where the container says how long it is, so a long
+    # video is not transcoded only to be skipped.
+    source_s = _duration(probe)
+    if source_s is not None and source_s > max_s:
+        raise AudioTooLongError(source_s)
 
     await _run(
         "ffmpeg",
@@ -113,7 +144,9 @@ async def extract_opus(source: str, dest: Path) -> float:
         str(dest),
     )
 
-    duration = (await _probe(str(dest))).get("format", {}).get("duration")
+    duration = _duration(await _probe(str(dest)))
     if duration is None:
         raise AudioExtractionError(f"could not read the duration of {dest}")
-    return float(duration)
+    if duration > max_s:
+        raise AudioTooLongError(duration)
+    return duration
