@@ -14,6 +14,8 @@ spec:
               value: pas-prototyping-storage
             - name: GEMINI_PROJECT
               value: pas-development-1
+            - name: TRANSCRIPTION_BACKEND
+              value: whisper
         - name: cloud-sql-proxy
           args:
             - "--private-ip"

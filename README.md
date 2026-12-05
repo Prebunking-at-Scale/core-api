@@ -19,6 +19,14 @@ The database values there match `compose.yaml`; keep the two in step. Note that
 `JWT_SECRET` and the `GEMINI_*` variables have no defaults and the app will not start
 without them.
 
+`TRANSCRIPTION_BACKEND` chooses how videos are transcribed, and has no default either:
+
+- `gemini` sends the video to Gemini, which also reads on-screen text.
+- `whisper` extracts the audio with ffmpeg and sends it to the vast.ai
+  `whisper-transcription` endpoint. Audio only. It also needs `VAST_API_KEY`,
+  `WHISPER_VAST_ENDPOINT`, `WHISPER_MAX_CONCURRENT`, `WHISPER_MAX_SPEED`, `WHISPER_REQUEST_TIMEOUT_S` and
+  `WHISPER_MAX_AUDIO_S` (see `core/analysis/whisper.py`), and `ffmpeg` on the path.
+
 If you are updating an `.env` written before the spread-pattern redesign, read the
 MIGRATING section at the bottom of `.env.example` — several virality tuning variables
 were deleted and four changed meaning while keeping their names. Nothing validates
