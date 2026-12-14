@@ -3,9 +3,10 @@ from typing import Any
 from litestar import Litestar, Router, get
 from litestar.datastructures import State
 from litestar.di import Provide
+from litestar.middleware.logging import LoggingMiddlewareConfig
 from litestar.openapi import OpenAPIConfig
 from litestar.openapi.spec import Components, SecurityScheme
-from litestar.plugins.structlog import StructlogPlugin
+from litestar.plugins.structlog import StructlogConfig, StructlogPlugin
 from psycopg import AsyncConnection
 from psycopg.rows import DictRow, dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -143,7 +144,16 @@ app: Litestar = Litestar(
         shutdown_db,
     ],
     plugins=[
-        StructlogPlugin(),
+        StructlogPlugin(
+            config=StructlogConfig(
+                # The defaults also log bodies, headers and cookies. Query
+                # strings are left out because some carry email addresses.
+                middleware_logging_config=LoggingMiddlewareConfig(
+                    request_log_fields=["method", "path", "path_params"],
+                    response_log_fields=["status_code"],
+                ),
+            ),
+        ),
     ],
     openapi_config=OpenAPIConfig(
         title="PAS Core API",
