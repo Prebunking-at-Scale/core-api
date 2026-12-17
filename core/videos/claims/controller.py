@@ -5,13 +5,14 @@ from uuid import UUID
 from litestar import Controller, delete, get, patch, post
 from litestar.di import Provide
 from litestar.dto import DTOData
-from litestar.exceptions import NotFoundException
+from litestar.exceptions import NotFoundException, ValidationException
 from litestar.params import Parameter
 
 from core.auth.guards import super_admin
 from core.errors import ConflictError
 from core.models import Claim
-from core.response import JSON, PaginatedJSON
+from core.response import JSON
+from core.search.models import SearchPage
 from core.uow import ConnectionFactory
 from core.videos.claims.models import (
     ClaimUpdate,
@@ -41,7 +42,7 @@ class ClaimController(Controller):
         summary="Add new claims for a video",
         dto=VideoClaimsDTO,
         return_dto=None,
-        raises=[ConflictError],
+        raises=[ConflictError, ValidationException],
         guards=[super_admin],
     )
     async def add_claims(
@@ -77,6 +78,7 @@ class ClaimController(Controller):
     @patch(
         path="/{claim_id:uuid}/metadata",
         summary="Update the metadata for a claim",
+        raises=[ValidationException],
         guards=[super_admin],
     )
     async def patch_claim_metadata(
@@ -160,8 +162,8 @@ class RootClaimController(Controller):
         ),
         limit: int = Parameter(100, query="limit", gt=0, le=1000),
         offset: int = Parameter(0, query="offset", ge=0),
-    ) -> PaginatedJSON[list[EnrichedClaim]]:
-        claims, total = await claims_service.get_all_claims(
+    ) -> SearchPage[list[EnrichedClaim]]:
+        claims, total, capped = await claims_service.get_all_claims(
             limit=limit,
             offset=offset,
             topic_id=topic_id,
@@ -173,9 +175,10 @@ class RootClaimController(Controller):
             end_date=end_date,
         )
         page = (offset // limit) + 1 if limit > 0 else 1
-        return PaginatedJSON(
+        return SearchPage(
             data=claims,
             total=total,
+            total_capped=capped,
             page=page,
             size=limit,
         )
