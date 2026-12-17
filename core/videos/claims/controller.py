@@ -5,7 +5,7 @@ from uuid import UUID
 from litestar import Controller, delete, get, patch, post
 from litestar.di import Provide
 from litestar.dto import DTOData
-from litestar.exceptions import NotFoundException
+from litestar.exceptions import NotFoundException, ValidationException
 from litestar.params import Parameter
 
 from core.auth.guards import super_admin
@@ -42,7 +42,7 @@ class ClaimController(Controller):
         summary="Add new claims for a video",
         dto=VideoClaimsDTO,
         return_dto=None,
-        raises=[ConflictError],
+        raises=[ConflictError, ValidationException],
         guards=[super_admin],
     )
     async def add_claims(
@@ -78,6 +78,7 @@ class ClaimController(Controller):
     @patch(
         path="/{claim_id:uuid}/metadata",
         summary="Update the metadata for a claim",
+        raises=[ValidationException],
         guards=[super_admin],
     )
     async def patch_claim_metadata(

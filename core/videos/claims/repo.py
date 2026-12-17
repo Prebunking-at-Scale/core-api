@@ -3,6 +3,7 @@ from typing import Any
 from uuid import UUID
 
 import psycopg
+from litestar.exceptions import ValidationException
 from psycopg.rows import DictRow
 from psycopg.types.json import Jsonb
 
@@ -11,6 +12,19 @@ from core.errors import ConflictError
 from core.models import Claim, Entity, Narrative, Topic, Video
 from core.search.models import COUNT_CAP
 from core.videos.claims.models import EnrichedClaim
+
+# What Postgres raises when video_claims_score_idx can't read a claim's score as
+# a number.
+BAD_SCORE_ERRORS = (
+    psycopg.errors.InvalidTextRepresentation,
+    psycopg.errors.NumericValueOutOfRange,
+)
+
+
+def bad_score(error: psycopg.Error) -> ValidationException:
+    return ValidationException(
+        f"claim metadata score must be a number: {error.diag.message_primary}"
+    )
 
 
 class ClaimRepository:
@@ -44,6 +58,8 @@ class ClaimRepository:
             )
         except psycopg.errors.UniqueViolation:
             raise ConflictError("video ids must be unique")
+        except BAD_SCORE_ERRORS as e:
+            raise bad_score(e) from e
 
         added_claims = []
         while True:
@@ -80,17 +96,20 @@ class ClaimRepository:
     async def update_claim_metadata(
         self, claim_id: UUID, metadata: dict[str, Any]
     ) -> dict[str, Any]:
-        await self._session.execute(
-            """
-            UPDATE video_claims
-            SET
-                metadata = metadata || %(metadata)s,
-                updated_at = now()
-            WHERE id = %(claim_id)s
-            RETURNING *
-            """,
-            {"claim_id": claim_id, "metadata": Jsonb(metadata)},
-        )
+        try:
+            await self._session.execute(
+                """
+                UPDATE video_claims
+                SET
+                    metadata = metadata || %(metadata)s,
+                    updated_at = now()
+                WHERE id = %(claim_id)s
+                RETURNING *
+                """,
+                {"claim_id": claim_id, "metadata": Jsonb(metadata)},
+            )
+        except BAD_SCORE_ERRORS as e:
+            raise bad_score(e) from e
         row = await self._session.fetchone()
         if not row:
             raise ValueError("claim not found")

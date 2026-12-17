@@ -1,9 +1,10 @@
+from typing import Any
 from unittest.mock import ANY
 from uuid import uuid4
 
 from litestar import Litestar
 from litestar.testing import AsyncTestClient
-from pytest import MonkeyPatch
+from pytest import MonkeyPatch, mark
 
 from core.models import Video, TranscriptSentence, Claim
 from core.videos.claims import repo as claims_repo
@@ -188,3 +189,65 @@ async def test_list_claims_count_stops_at_the_cap(
     body = (await api_key_client.get("/api/claims", params=params)).json()
     assert body["total"] == 2 and body["total_capped"] is True
     assert len(body["data"]) == 3  # the page itself isn't cut
+
+
+def claims_with_scores(scores: list[Any]) -> dict[str, Any]:
+    """A claims request body, as raw JSON so that scores can be invalid."""
+    return {
+        "claims": [
+            {
+                "id": str(uuid4()),
+                "claim": f"claim {i}",
+                "start_time_s": i,
+                "metadata": {"score": score},
+            }
+            for i, score in enumerate(scores)
+        ]
+    }
+
+
+@mark.parametrize(
+    "score",
+    ["high", "", True, {"value": 3}, 10**400],
+    ids=["text", "empty", "boolean", "object", "too-big"],
+)
+async def test_non_numeric_score_is_rejected(
+    api_key_client: AsyncTestClient[Litestar],
+    video: Video,
+    video_claims: VideoClaims,
+    score: Any,
+) -> None:
+    claims_url = f"/api/videos/{video.id}/claims"
+    before = (await api_key_client.get(claims_url)).json()
+
+    response = await api_key_client.post(
+        claims_url, json=claims_with_scores([3.0, score])
+    )
+    assert response.status_code == 400
+    assert "score must be a number" in response.json()["detail"]
+
+    response = await api_key_client.patch(
+        f"{claims_url}/{video_claims.claims[0].id}/metadata", json={"score": score}
+    )
+    assert response.status_code == 400
+    assert "score must be a number" in response.json()["detail"]
+
+    assert (await api_key_client.get(claims_url)).json() == before
+
+
+@mark.parametrize("score", [3, 2.5, "3.5", None])
+async def test_numeric_or_null_score_is_accepted(
+    api_key_client: AsyncTestClient[Litestar],
+    video: Video,
+    video_claims: VideoClaims,
+    score: Any,
+) -> None:
+    claims_url = f"/api/videos/{video.id}/claims"
+    response = await api_key_client.post(claims_url, json=claims_with_scores([score]))
+    assert response.status_code == 201
+
+    response = await api_key_client.patch(
+        f"{claims_url}/{video_claims.claims[0].id}/metadata", json={"score": score}
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["score"] == score
