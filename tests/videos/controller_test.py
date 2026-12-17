@@ -1,9 +1,12 @@
 import uuid
+from datetime import datetime, timedelta
 from unittest.mock import ANY
 
 from litestar import Litestar
 from litestar.testing import AsyncTestClient
+from pytest import mark
 
+import core.app as app
 from core.models import Video
 from tests.videos.conftest import VideoFactory, create_video
 
@@ -391,6 +394,95 @@ async def test_get_videos_by_expected_views_platform_filter_case_insensitive(
     video_ids = [v["id"] for v in videos]
 
     assert str(video.id) in video_ids
+
+
+async def add_video_uploaded_a_day_ago(
+    client: AsyncTestClient[Litestar], views: int, platform: str = "youtube"
+) -> str:
+    video = VideoFactory.build(
+        views=views,
+        platform=platform,
+        uploaded_at=datetime.now() - timedelta(days=1),
+    )
+    response = await client.post("/api/videos/", json=video.model_dump(mode="json"))
+    assert response.status_code == 201
+    return str(video.id)
+
+
+async def let_hours_pass(hours: float) -> None:
+    """Move every timestamp the query reads back, as if `hours` had gone by."""
+    async with app.app.state.connection_factory() as conn:
+        await conn.execute(
+            """
+            UPDATE videos SET
+                uploaded_at = uploaded_at - %(hours)s * INTERVAL '1 hour',
+                updated_at = updated_at - %(hours)s * INTERVAL '1 hour'
+            """,
+            {"hours": hours},
+        )
+        await conn.execute(
+            "UPDATE video_stats SET recorded_at = recorded_at - %(hours)s * INTERVAL '1 hour'",
+            {"hours": hours},
+        )
+
+
+async def rescrape_targets(
+    client: AsyncTestClient[Litestar], limit: int = 100, platform: str = "youtube"
+) -> list[str]:
+    response = await client.get(
+        f"/api/videos/by-expected-views?limit={limit}&platform={platform}"
+    )
+    assert response.status_code == 200
+    return [video["id"] for video in response.json()["data"]]
+
+
+@mark.parametrize("platform", ["youtube", "tiktok"])
+async def test_unavailable_video_makes_way_for_live_videos(
+    api_key_client: AsyncTestClient[Litestar], platform: str
+) -> None:
+    deleted = await add_video_uploaded_a_day_ago(api_key_client, 10_000, platform)
+    live = await add_video_uploaded_a_day_ago(api_key_client, 1_000, platform)
+    await let_hours_pass(24 * 30)
+    assert await rescrape_targets(api_key_client, 1, platform) == [deleted]
+
+    # The scrapers send an update with no stats when they can't fetch a video
+    response = await api_key_client.patch(f"/api/videos/{deleted}", json={})
+    assert response.status_code == 200
+    assert await rescrape_targets(api_key_client, platform=platform) == [live]
+
+    response = await api_key_client.patch(f"/api/videos/{live}", json={"views": 31_000})
+    assert response.status_code == 200
+    assert await rescrape_targets(api_key_client, platform=platform) == []
+
+    # Both can be checked again, but the deleted one no longer comes first
+    await let_hours_pass(2)
+    assert await rescrape_targets(api_key_client, platform=platform) == [live, deleted]
+
+
+async def test_video_drops_down_the_list_until_it_gets_new_stats(
+    api_key_client: AsyncTestClient[Litestar],
+) -> None:
+    private = await add_video_uploaded_a_day_ago(api_key_client, 1_000)
+    await let_hours_pass(24)
+    await api_key_client.patch(f"/api/videos/{private}", json={"views": 4_000})
+
+    # Gains 1,000 views a day. The other gained 3,000 a day until it went private.
+    live = await add_video_uploaded_a_day_ago(api_key_client, 1_000)
+
+    order = []
+    for day in range(1, 6):
+        await let_hours_pass(24)
+        order.append(await rescrape_targets(api_key_client))
+        await api_key_client.patch(f"/api/videos/{private}", json={})
+        await api_key_client.patch(
+            f"/api/videos/{live}", json={"views": 1_000 + 1_000 * day}
+        )
+    assert order[0] == [private, live]
+    assert order[-1] == [live, private]
+
+    await api_key_client.patch(f"/api/videos/{private}", json={"views": 50_000})
+    await let_hours_pass(24)
+    assert await rescrape_targets(api_key_client) == [private, live]
 
 
 async def test_metadata_only_update_does_not_add_stats_history(

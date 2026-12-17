@@ -337,7 +337,12 @@ class VideoRepository:
     async def get_videos_by_expected_views(
         self, limit: int, min_age_hours: float, platform: str | None = None
     ) -> list[Video]:
-        """Get videos ordered by expected views since last stats update"""
+        """Get videos ordered by expected views since we last checked their stats.
+
+        A check that finds no new stats, such as one on a deleted video, only moves
+        `updated_at`. Measuring the view rate up to that check brings the rate down each
+        time, so a video that never changes drops down the list.
+        """
         params: dict[str, Any] = {
             "limit": limit,
             "min_age_seconds": min_age_hours * 3600,
@@ -369,19 +374,21 @@ class VideoRepository:
             view_rates AS (
                 SELECT
                     v.id as video_id,
-                    ls.recorded_at,
                     CASE
                         WHEN ps.prev_views IS NOT NULL
-                             AND EXTRACT(EPOCH FROM (ls.recorded_at - ps.prev_recorded_at)) > 0
-                        THEN (GREATEST((v.views - ps.prev_views), 0)) / EXTRACT(EPOCH FROM (ls.recorded_at - ps.prev_recorded_at))
+                             AND EXTRACT(EPOCH FROM (lc.checked_at - ps.prev_recorded_at)) > 0
+                        THEN (GREATEST((v.views - ps.prev_views), 0)) / EXTRACT(EPOCH FROM (lc.checked_at - ps.prev_recorded_at))
                         WHEN v.uploaded_at IS NOT NULL
-                             AND EXTRACT(EPOCH FROM (ls.recorded_at - v.uploaded_at)) > 0
-                        THEN v.views / EXTRACT(EPOCH FROM (ls.recorded_at - v.uploaded_at))
+                             AND EXTRACT(EPOCH FROM (lc.checked_at - v.uploaded_at)) > 0
+                        THEN v.views / EXTRACT(EPOCH FROM (lc.checked_at - v.uploaded_at))
                         ELSE 0
                     END as views_per_second,
-                    EXTRACT(EPOCH FROM (NOW() - ls.recorded_at)) as seconds_since_update
+                    EXTRACT(EPOCH FROM (NOW() - lc.checked_at)) as seconds_since_check
                 FROM videos v
                 INNER JOIN latest_stats ls ON v.id = ls.video_id
+                CROSS JOIN LATERAL (
+                    SELECT GREATEST(ls.recorded_at, v.updated_at) as checked_at
+                ) lc
                 LEFT JOIN previous_stats ps ON v.id = ps.video_id
             )
             SELECT
@@ -402,10 +409,10 @@ class VideoRepository:
                 v.likes,
                 v.comments,
                 v.channel_followers,
-                (vr.views_per_second * vr.seconds_since_update) as expected_views
+                (vr.views_per_second * vr.seconds_since_check) as expected_views
             FROM videos v
             INNER JOIN view_rates vr ON v.id = vr.video_id
-            WHERE vr.seconds_since_update >= %(min_age_seconds)s
+            WHERE vr.seconds_since_check >= %(min_age_seconds)s
             {platform_filter}
             ORDER BY expected_views DESC
             LIMIT %(limit)s
