@@ -128,7 +128,8 @@ Each sentence should be in the same language as it appears or is spoken in the v
                 ),
             )
 
-            if not response.parsed or not isinstance(response.parsed, list):
+            # An empty list is a video with no speech or text, not an error.
+            if not isinstance(response.parsed, list):
                 raise ValueError(
                     f"Did not get expected response from Gemini: {response.parsed}"
                 )

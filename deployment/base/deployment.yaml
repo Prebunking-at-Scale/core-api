@@ -89,6 +89,30 @@ spec:
               value: gemini-2.5-flash-lite
             - name: GENAI_LABEL_SERVICE
               value: core-api
+            # gemini or whisper. See core/analysis/transcription.py.
+            - name: TRANSCRIPTION_BACKEND
+              value: gemini
+            - name: WHISPER_VAST_ENDPOINT
+              value: whisper-transcription
+            # Per process: uvicorn runs 5 workers per pod.
+            - name: WHISPER_MAX_CONCURRENT
+              value: "1"
+            # Audio seconds per second, per process: 2 replicas x 5 workers x 2
+            # caps prod at 20x realtime. PAS averages about 3x.
+            - name: WHISPER_MAX_SPEED
+              value: "2"
+            - name: WHISPER_REQUEST_TIMEOUT_S
+              value: "300"
+            - name: WHISPER_MAX_AUDIO_S
+              value: "1800"
+            # Only read when TRANSCRIPTION_BACKEND is whisper; the app will not
+            # start on whisper without it.
+            - name: VAST_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: vast
+                  key: api-key
+                  optional: true
         - name: cloud-sql-proxy
           image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.17.1
           args:

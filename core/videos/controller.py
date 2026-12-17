@@ -16,7 +16,7 @@ from litestar.dto import DTOData
 from litestar.exceptions import NotFoundException
 from litestar.params import Parameter
 
-from core.analysis import genai
+from core.analysis import transcription
 from core.analysis.keywords import DEFAULT_KEYWORDS
 from core.auth.guards import super_admin
 from core.config import VIDEO_STORAGE_BUCKET_NAME
@@ -95,27 +95,22 @@ async def extract_transcript_and_claims(
         log.warning("skipping video without destination path")
         return
 
-    if VIDEO_STORAGE_BUCKET_NAME == "local":
-        video_path = video.source_url
-    else:
-        video_path = f"gs://{VIDEO_STORAGE_BUCKET_NAME}/{video.destination_path}"
-    result = await genai.generate_transcript(video_path)
+    result = await transcription.transcribe(video)
+    if not result:
+        # Failed (already logged) or no speech: no transcript, so no language and
+        # no claims. The video's language is left unset rather than guessed.
+        return
+
     sentences = [
         TranscriptSentence(**x.model_dump(), metadata={"language": x.language})
         for x in result
     ]
-    all_languages = [s.language for s in result]
-    language_counts = Counter(all_languages)
-    most_common: str = language_counts.most_common(1)[0][0]
-    overall_language: str | None = most_common if sentences else None
+    transcript = Transcript(video_id=video.id, sentences=sentences)
+    await transcript_service.add_transcript(video.id, transcript)
 
-    if sentences:
-        transcript = Transcript(video_id=video.id, sentences=sentences)
-        await transcript_service.add_transcript(video.id, transcript)
-
-    if overall_language:
-        video.metadata["language"] = overall_language
-        await video_service.patch_video(video.id, video)
+    language_counts = Counter(s.language for s in result)
+    video.metadata["language"] = language_counts.most_common(1)[0][0]
+    await video_service.patch_video(video.id, video)
 
     orgs: list[str] = video.metadata.get("for_organisation", [])
     if not orgs:

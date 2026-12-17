@@ -17,6 +17,7 @@ env:
   GEMINI_PROJECT: project
   GEMINI_LOCATION: location
   GEMINI_MODEL: model
+  TRANSCRIPTION_BACKEND: gemini
 
 jobs:
   test:
@@ -42,6 +43,8 @@ jobs:
         run: |
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install postgresql-16-pgvector
+      - name: Install ffmpeg
+        run: sudo apt-get install -y ffmpeg
       - name: Run tests
         run: uv run pytest
         env:
