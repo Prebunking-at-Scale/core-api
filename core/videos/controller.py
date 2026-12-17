@@ -378,7 +378,7 @@ class VideoController(Controller):
 
     @get(
         path="/by-expected-views",
-        summary="Get videos ordered by expected views since last stats update",
+        summary="Get videos ordered by expected views since their stats were last checked",
     )
     async def get_videos_by_expected_views(
         self,
