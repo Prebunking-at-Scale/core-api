@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 from core.analysis import embedding
 from core.errors import ConflictError
 from core.models import Claim, Entity, Narrative, Topic, Video
+from core.search.models import COUNT_CAP
 from core.videos.claims.models import EnrichedClaim
 
 
@@ -265,7 +266,9 @@ class ClaimRepository:
         max_score: float | None = None,
         start_date: datetime | None = None,
         end_date: datetime | None = None,
-    ) -> tuple[list[EnrichedClaim], int]:
+    ) -> tuple[list[EnrichedClaim], int, bool]:
+        """One page of claims, newest first, with how many match: (claims, total,
+        capped). The count stops at COUNT_CAP; an exact one reads every claim."""
         # Build the query conditionally
         where_conditions = []
         joins = [" "]
@@ -311,12 +314,14 @@ class ClaimRepository:
         )
         join_clause = " ".join(joins)
 
-        # Get total count
         count_query = f"""
-            SELECT COUNT(*)
-            FROM video_claims c
-            {join_clause}
-            {where_clause}
+            SELECT COUNT(*) FROM (
+                SELECT 1
+                FROM video_claims c
+                {join_clause}
+                {where_clause}
+                LIMIT {COUNT_CAP + 1}
+            ) matches
         """
         await self._session.execute(count_query, params)
         total_row = await self._session.fetchone()
@@ -347,7 +352,7 @@ class ClaimRepository:
                 EnrichedClaim(topics=topics, entities=entities, video=video, narratives=narratives, **row)
             )
 
-        return claims, total
+        return claims, min(total, COUNT_CAP), total > COUNT_CAP
 
     async def associate_topics_with_claim(
         self, claim_id: UUID, topic_ids: list[UUID]

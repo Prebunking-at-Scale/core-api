@@ -1,9 +1,12 @@
 from unittest.mock import ANY
+from uuid import uuid4
 
 from litestar import Litestar
 from litestar.testing import AsyncTestClient
+from pytest import MonkeyPatch
 
 from core.models import Video, TranscriptSentence, Claim
+from core.videos.claims import repo as claims_repo
 from core.videos.claims.models import VideoClaims
 from tests.videos.conftest import ClaimsFactory
 
@@ -137,3 +140,51 @@ async def test_find_nearest_sentence():
     assert find_nearest_sentence(claim2, sentences) == sentences[2]
     assert find_nearest_sentence(claim3, sentences) == sentences[0]
     assert find_nearest_sentence(claim4, sentences) == sentences[3]
+
+
+async def add_scored_claims(
+    client: AsyncTestClient[Litestar], video: Video, scores: list[float | None]
+) -> None:
+    claims = [
+        Claim(
+            id=uuid4(),
+            claim=f"claim {i}",
+            start_time_s=i,
+            metadata={} if score is None else {"score": score},
+        )
+        for i, score in enumerate(scores)
+    ]
+    response = await client.post(
+        f"/api/videos/{video.id}/claims",
+        json=VideoClaims(video_id=video.id, claims=claims).model_dump(mode="json"),
+    )
+    assert response.status_code == 201
+
+
+async def test_list_claims_filters_by_score(
+    api_key_client: AsyncTestClient[Litestar], video: Video
+) -> None:
+    await add_scored_claims(api_key_client, video, [1.0, 2.5, 3.0, 5.0, None])
+    response = await api_key_client.get(
+        "/api/claims", params={"min_score": 2.5, "max_score": 3, "limit": 10, "offset": 0}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert {c["metadata"]["score"] for c in body["data"]} == {2.5, 3.0}
+    assert body["total"] == 2
+    assert body["total_capped"] is False
+
+
+async def test_list_claims_count_stops_at_the_cap(
+    api_key_client: AsyncTestClient[Litestar], video: Video, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr(claims_repo, "COUNT_CAP", 2)
+    params = {"min_score": 2.5, "limit": 10, "offset": 0}
+    await add_scored_claims(api_key_client, video, [3.0, 3.0])
+    body = (await api_key_client.get("/api/claims", params=params)).json()
+    assert body["total"] == 2 and body["total_capped"] is False
+
+    await add_scored_claims(api_key_client, video, [4.0])
+    body = (await api_key_client.get("/api/claims", params=params)).json()
+    assert body["total"] == 2 and body["total_capped"] is True
+    assert len(body["data"]) == 3  # the page itself isn't cut

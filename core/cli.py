@@ -23,7 +23,7 @@ async def fetch_claims(limit: int = 400):
         async with pool.connection() as conn:
             async with conn.cursor() as cur:
                 repo = ClaimRepository(cur)
-                claims, _ = await repo.get_all_claims(limit=limit, offset=0)
+                claims, _, _ = await repo.get_all_claims(limit=limit, offset=0)
                 return claims
     finally:
         await pool.close()

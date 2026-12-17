@@ -111,7 +111,7 @@ class ClaimsService:
         max_score: float | None = None,
         start_date: datetime | None = None,
         end_date: datetime | None = None,
-    ) -> tuple[list[EnrichedClaim], int]:
+    ) -> tuple[list[EnrichedClaim], int, bool]:
         async with self.repo() as repo:
             return await repo.get_all_claims(
                 limit=limit,
