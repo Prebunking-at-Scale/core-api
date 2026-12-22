@@ -1,5 +1,6 @@
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any
+from typing import Any, AsyncIterator
 from uuid import UUID
 
 import psycopg
@@ -308,20 +309,168 @@ class AlertRepository:
     # The daily run ---------------------------------------------------------------
 
     async def recipients_with_alerts(self) -> list[DictRow]:
-        """Each person with an enabled alert, while they and their organisation are
-        active: (user_id, organisation_id, email)."""
+        """Each person with an enabled alert, their own or the ready-made one, while they
+        and their organisation are active: (user_id, organisation_id, email)."""
         await self._session.execute(
             """
             SELECT DISTINCT a.user_id, a.organisation_id, u.email
-            FROM alert_rules a
+            FROM (
+                SELECT user_id, organisation_id FROM alert_rules WHERE enabled
+                UNION
+                SELECT user_id, organisation_id FROM arrival_alerts WHERE enabled
+            ) a
             JOIN users u ON u.id = a.user_id
             JOIN organisations o ON o.id = a.organisation_id AND o.deactivated IS NULL
             JOIN organisation_users ou ON ou.user_id = a.user_id AND ou.organisation_id = a.organisation_id
                  AND ou.deactivated IS NULL
-            WHERE a.enabled
             """
         )
         return await self._session.fetchall()
+
+    # The ready-made alert "Narratives arriving in [language]" ----------------------
+
+    async def arrival_setting(self, organisation_id: UUID, user_id: UUID) -> DictRow:
+        """The person's setting, with defaults when they never changed it: enabled,
+        language (theirs or NULL), organisation_language, checked_until, last_match_at."""
+        await self._session.execute(
+            """
+            SELECT coalesce(a.enabled, false) AS enabled, a.language, o.language AS organisation_language,
+                   a.checked_until,
+                   (SELECT max(r.reported_at) FROM arrival_alert_reports r
+                    WHERE r.user_id = %(user_id)s AND r.organisation_id = %(organisation_id)s) AS last_match_at
+            FROM organisations o
+            LEFT JOIN arrival_alerts a ON a.organisation_id = o.id AND a.user_id = %(user_id)s
+            WHERE o.id = %(organisation_id)s
+            """,
+            {"organisation_id": organisation_id, "user_id": user_id},
+        )
+        row = await self._session.fetchone()
+        assert row
+        return row
+
+    async def save_arrival_setting(
+        self, organisation_id: UUID, user_id: UUID, enabled: bool, language: str | None, restart: bool
+    ) -> None:
+        await self._session.execute(
+            """
+            INSERT INTO arrival_alerts (user_id, organisation_id, enabled, language)
+            VALUES (%(user_id)s, %(organisation_id)s, %(enabled)s, %(language)s)
+            ON CONFLICT (user_id, organisation_id) DO UPDATE
+            SET enabled = EXCLUDED.enabled, language = EXCLUDED.language, updated_at = CURRENT_TIMESTAMP,
+                checked_until = CASE WHEN %(restart)s THEN CURRENT_TIMESTAMP ELSE arrival_alerts.checked_until END
+            """,
+            {
+                "organisation_id": organisation_id,
+                "user_id": user_id,
+                "enabled": enabled,
+                "language": language,
+                "restart": restart,
+            },
+        )
+
+    async def arrival_cutoff(self) -> datetime:
+        """A run covers claims ingested until an hour ago, so the pipeline has had time
+        to link them to their narratives."""
+        await self._session.execute("SELECT (CURRENT_TIMESTAMP - interval '1 hour')::timestamp AS cutoff")
+        row = await self._session.fetchone()
+        assert row
+        return row["cutoff"]
+
+    async def arrivals(self, language: str, since: datetime, cutoff: datetime) -> list[DictRow]:
+        """Narratives created before `since`, with no claims in the language ingested
+        before it and at least one ingested between `since` and `cutoff`, and early
+        surge now. One row per narrative, with the first of those claims and its video
+        (recorded with the report)."""
+        await self._session.execute(
+            """
+            WITH new_claims AS (
+                SELECT c.id, c.video_id, c.start_time_s, c.created_at, cn.narrative_id
+                FROM video_claims c
+                JOIN claim_narratives cn ON cn.claim_id = c.id
+                WHERE c.metadata->>'language' = %(language)s
+                  AND c.created_at >= %(since)s AND c.created_at < %(cutoff)s
+            )
+            SELECT DISTINCT ON (n.id)
+                   n.id AS narrative_id, n.title AS narrative_title, n.created_at AS narrative_created_at,
+                   nc.id AS claim_id, nc.video_id
+            FROM new_claims nc
+            JOIN narratives n ON n.id = nc.narrative_id
+            WHERE n.created_at < %(since)s
+              AND n.spread_pattern = 'early_surge'
+              AND NOT EXISTS (
+                  SELECT 1 FROM claim_narratives cn2
+                  JOIN video_claims c2 ON c2.id = cn2.claim_id
+                  WHERE cn2.narrative_id = n.id
+                    AND c2.metadata->>'language' = %(language)s
+                    AND c2.created_at < %(since)s
+              )
+            ORDER BY n.id, nc.created_at, nc.start_time_s
+            """,
+            {"language": language, "since": since, "cutoff": cutoff},
+        )
+        return await self._session.fetchall()
+
+    async def arrival_acceleration(self, narrative_ids: list[UUID]) -> dict[UUID, float]:
+        """The percentile of each narrative's latest acceleration."""
+        await self._session.execute(
+            """
+            SELECT DISTINCT ON (narrative_id) narrative_id, (metadata->>'percentile')::float AS percentile
+            FROM narrative_analysis_indicators
+            WHERE narrative_id = ANY(%(ids)s) AND indicator_type = 'acceleration_rate'
+            ORDER BY narrative_id, calculated_at DESC
+            """,
+            {"ids": narrative_ids},
+        )
+        return {
+            row["narrative_id"]: row["percentile"]
+            for row in await self._session.fetchall()
+            if row["percentile"] is not None
+        }
+
+    async def arrivals_reported(
+        self, organisation_id: UUID, user_id: UUID, language: str, narrative_ids: list[UUID]
+    ) -> set[UUID]:
+        await self._session.execute(
+            """
+            SELECT narrative_id FROM arrival_alert_reports
+            WHERE user_id = %(user_id)s AND organisation_id = %(organisation_id)s
+              AND language = %(language)s AND narrative_id = ANY(%(ids)s)
+            """,
+            {"organisation_id": organisation_id, "user_id": user_id, "language": language, "ids": narrative_ids},
+        )
+        return {row["narrative_id"] for row in await self._session.fetchall()}
+
+    @asynccontextmanager
+    async def savepoint(self, name: str) -> AsyncIterator[None]:
+        """Undo only what's written inside it if it fails, keeping the rest of the transaction."""
+        await self._session.execute(f"SAVEPOINT {name}")
+        try:
+            yield
+        except Exception:
+            await self._session.execute(f"ROLLBACK TO SAVEPOINT {name}")
+            raise
+        await self._session.execute(f"RELEASE SAVEPOINT {name}")
+
+    async def record_arrivals(
+        self, organisation_id: UUID, user_id: UUID, language: str, rows: list[dict[str, Any]], cutoff: datetime
+    ) -> None:
+        """What was e-mailed, and how far the alert has checked."""
+        if rows:
+            await self._session.executemany(
+                """
+                INSERT INTO arrival_alert_reports (user_id, organisation_id, language, narrative_id, video_id, claim_id)
+                VALUES (%(user_id)s, %(organisation_id)s, %(language)s, %(narrative_id)s, %(video_id)s, %(claim_id)s)
+                ON CONFLICT DO NOTHING
+                """,
+                [{"organisation_id": organisation_id, "user_id": user_id, "language": language, **row} for row in rows],
+            )
+        await self._session.execute(
+            """
+            UPDATE arrival_alerts SET checked_until = greatest(checked_until, %(cutoff)s)
+            WHERE user_id = %(user_id)s AND organisation_id = %(organisation_id)s
+            """,
+            {"organisation_id": organisation_id, "user_id": user_id, "cutoff": cutoff},
+        )
 
     async def counting_since(self, alert_id: UUID) -> datetime:
         await self._session.execute("SELECT counting_since FROM alert_rules WHERE id = %(id)s", {"id": alert_id})

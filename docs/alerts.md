@@ -70,3 +70,26 @@ follow one narrative (scope `specific`) become alerts with one `new_claim_in_nar
 condition on that narrative and no filters (28). Threshold alerts on every narrative
 (scope `general`) are not carried over. Today's `alerts`, `alerts_triggered` and `alert_executions` are kept until
 the new alerts have been checked in production.
+
+## The ready-made alert: narratives arriving in a language (29)
+
+Decisions and the production replay: `docs/location-alerts-decisions.md`.
+
+- One per person and organisation (`arrival_alerts`), off until they switch it on. No
+  row means off. `language` NULL means the organisation's (`organisations.language`),
+  following it if it changes.
+- Each run reports a narrative when it was created before `checked_until`, had no claim
+  in the language ingested before it, has at least one ingested between `checked_until`
+  and the cutoff (an hour before the run), and its `spread_pattern` is `early_surge`.
+  Ingested is `video_claims.created_at`; the language is `metadata->>'language'`.
+- Each narrative is reported once per person and language (`arrival_alert_reports`).
+  `checked_until` moves to the cutoff after every run, even with nothing to report, and
+  is reset to now when the alert is switched on or its language changes.
+- Limit: a claim linked to its narrative after the run that covered its ingestion is
+  never reported; the hour before the cutoff gives the pipeline time to link it.
+- In the e-mail it comes first, before the person's alerts: a list of the narratives,
+  each linked to its page, with its age (no videos or claims); fastest acceleration first, no claims and
+  no cap. The subject starts with its count: "3 narratives arriving in Spanish · 2 alerts
+  triggered". It is sent even when it is the only thing in the e-mail.
+- API: `GET`/`PUT /api/alerts/arrivals` (`{"enabled": true, "language": "pt" | null}`) and
+  `GET /api/alerts/arrivals/preview`.
