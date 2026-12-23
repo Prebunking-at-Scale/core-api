@@ -4,7 +4,15 @@ from litestar import Controller, delete, get, post, put
 from litestar.di import Provide
 from litestar.params import Parameter
 
-from core.alerts.models import AlertRule, AlertRuleInput, DigestEntry, NarrativeOption
+from core.alerts.models import (
+    AlertRule,
+    AlertRuleInput,
+    ArrivalAlert,
+    ArrivalAlertInput,
+    ArrivalSection,
+    DigestEntry,
+    NarrativeOption,
+)
 from core.alerts.service import AlertService
 from core.auth.models import Organisation, User
 from core.response import JSON
@@ -64,6 +72,42 @@ class AlertController(Controller):
         self, alert_service: AlertService, organisation: Organisation, user: User
     ) -> JSON[list[DigestEntry]]:
         return JSON(await alert_service.digest_preview(organisation.id, user.id))
+
+    @get(
+        path="/arrivals",
+        summary='Your ready-made alert "Narratives arriving in [language]"',
+        description=(
+            "Off until you switch it on. Its language is yours if you chose one, or else "
+            "the organisation's (follows_organisation: true), following it if it changes."
+        ),
+    )
+    async def get_arrival_alert(
+        self, alert_service: AlertService, organisation: Organisation, user: User
+    ) -> JSON[ArrivalAlert]:
+        return JSON(await alert_service.get_arrival(organisation.id, user.id))
+
+    @put(
+        path="/arrivals",
+        summary="Switch your ready-made alert on or off, or change its language",
+        description=(
+            "language: a two-letter code, or null for the organisation's. Switching it on, "
+            "or changing its language, starts checking from now."
+        ),
+    )
+    async def save_arrival_alert(
+        self, alert_service: AlertService, organisation: Organisation, user: User, data: ArrivalAlertInput
+    ) -> JSON[ArrivalAlert]:
+        return JSON(await alert_service.save_arrival(organisation.id, user.id, data))
+
+    @get(
+        path="/arrivals/preview",
+        summary="What your ready-made alert would report in the next e-mail, so far",
+        description="Videos fastest-growing first, each with the narratives it brought into the language.",
+    )
+    async def arrival_preview(
+        self, alert_service: AlertService, organisation: Organisation, user: User
+    ) -> JSON[ArrivalSection]:
+        return JSON(await alert_service.arrival_preview(organisation.id, user.id))
 
     @get(path="/{alert_id:uuid}", summary="One of your alerts")
     async def get_alert(

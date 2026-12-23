@@ -4,11 +4,11 @@ condition watches new narratives, new claims, or new claims in one narrative, wi
 search's filters."""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from litestar.exceptions import HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, computed_field
 
 ConditionType = Literal["new_narrative", "new_claim", "new_claim_in_narrative"]
 CONDITION_TYPES: tuple[ConditionType, ...] = ("new_narrative", "new_claim", "new_claim_in_narrative")
@@ -127,3 +127,42 @@ class DigestEntry(BaseModel):
 
 # Connected narratives listed under a new narrative (context, not matches)
 CONNECTED_NARRATIVES_LIMIT = 5
+
+
+# The ready-made alert "Narratives arriving in [language]" ------------------------
+# docs/location-alerts-decisions.md: an existing narrative, with no claims in the language
+# yet, gets its first one since the last check while its spread pattern is early surge.
+
+
+class ArrivalAlert(BaseModel):
+    enabled: bool
+    # The language it watches: the person's choice, or else the organisation's
+    language: str
+    follows_organisation: bool
+    organisation_language: str
+    last_match_at: datetime | None = None
+
+
+class ArrivalAlertInput(BaseModel):
+    enabled: bool
+    # None: the organisation's language, following it if it changes
+    language: Annotated[str, Field(pattern=r"^[a-z]{2}$")] | None = None
+
+
+class ArrivalNarrative(BaseModel):
+    id: UUID
+    title: str
+    link: str
+    created_at: datetime
+    acceleration: float | None = None
+
+
+class ArrivalSection(BaseModel):
+    language: str
+    # Fastest-growing first
+    narratives: list[ArrivalNarrative] = []
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def total(self) -> int:
+        return len(self.narratives)

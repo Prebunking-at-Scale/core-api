@@ -19,7 +19,13 @@ SPREAD_PATTERNS = {
 }
 
 
+# Where pycountry's name isn't the everyday one
+LANGUAGE_NAMES = {"el": "Greek"}
+
+
 def language_name(code: str) -> str:
+    if code in LANGUAGE_NAMES:
+        return LANGUAGE_NAMES[code]
     found = pycountry.languages.get(alpha_2=code) or pycountry.languages.get(alpha_3=code)
     return found.name if found else code
 

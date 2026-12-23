@@ -1,12 +1,14 @@
+from datetime import UTC, datetime
 from html import escape
 from typing import TYPE_CHECKING
 
 import i18n
 
 from core import config
+from core.alerts.summary import language_name
 
 if TYPE_CHECKING:
-    from core.alerts.models import DigestEntry
+    from core.alerts.models import ArrivalSection, DigestEntry
 
 button_style = (
     "background: #00533D; color: #ffffff; border-radius: 6px; display: block;"
@@ -87,7 +89,50 @@ def magic_link_message(token: str, locale: str) -> tuple[str, str]:
     return subject, body
 
 
-def alert_digest_message(entries: "list[DigestEntry]", summaries: dict) -> tuple[str, str]:
+def _plural(n: int, one: str) -> str:
+    return f"{n} {one}" if n == 1 else f"{n} {one}s"
+
+
+def _age(created_at: datetime, now: datetime) -> str:
+    days = (now - created_at).days
+    if days < 1:
+        return "less than a day old"
+    if days < 14:
+        return _plural(days, "day") + " old"
+    if days < 60:
+        return _plural(days // 7, "week") + " old"
+    if days < 730:
+        return _plural(days // 30, "month") + " old"
+    return _plural(days // 365, "year") + " old"
+
+
+def arrival_subject(arrivals: "ArrivalSection") -> str:
+    return f"{_plural(arrivals.total, 'narrative')} arriving in {language_name(arrivals.language)}"
+
+
+def arrival_section_html(arrivals: "ArrivalSection") -> str:
+    """The ready-made alert, at the top of the e-mail: the narratives arriving in the
+    language, each linked to its page, with its age."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    out = (
+        '<h2 style="margin: 0; padding-bottom: 0.3em; border-bottom: 2px solid #00533D; '
+        f'color: #1F2937; font-size: 1.25em;">Narratives arriving in {escape(language_name(arrivals.language))}</h2>'
+        '<ul style="margin: 0.6em 0 0.2em 0; padding-left: 1.4em; color: #1F2937;">'
+    )
+    for n in arrivals.narratives:
+        out += (
+            f'<li style="margin: 0.25em 0; line-height: 1.4;">'
+            f'<a href="{escape(config.APP_BASE_URL + n.link)}" style="color: #1F2937; text-decoration: underline;">'
+            f"<strong>{escape(n.title)}</strong></a> "
+            f'<span style="color: #6B7280;">&middot; {escape(_age(n.created_at, now))}</span></li>'
+        )
+    out += "</ul>"
+    return f'<div style="background: white; border-radius: 8px; margin: 1em 0; padding: 1em 1.2em;">{out}</div>'
+
+
+def alert_digest_message(
+    entries: "list[DigestEntry]", summaries: dict, arrivals: "ArrivalSection | None" = None
+) -> tuple[str, str]:
     """The daily alerts e-mail (frontend docs/alerts.md, "Daily digest"), in English:
     per triggered alert, new narratives, new claims in each followed narrative, then
     new claims; each title in bold with the conditions it met, 5 per section.
@@ -95,7 +140,10 @@ def alert_digest_message(entries: "list[DigestEntry]", summaries: dict) -> tuple
     from core.alerts.models import DigestSection
 
     count = len(entries)
-    subject = f"{count} alert triggered" if count == 1 else f"{count} alerts triggered"
+    subjects = [arrival_subject(arrivals)] if arrivals and arrivals.total else []
+    if count:
+        subjects.append(f"{count} alert triggered" if count == 1 else f"{count} alerts triggered")
+    subject = " · ".join(subjects)
     section_title = "margin: 1.2em 0 0.3em 0; font-size: 1em; color: #1F2937;"
     item_style = "margin: 0.25em 0; color: #1F2937; line-height: 1.4;"
 
@@ -131,7 +179,7 @@ def alert_digest_message(entries: "list[DigestEntry]", summaries: dict) -> tuple
                 out += "</ul>"
         return out
 
-    blocks = ""
+    blocks = arrival_section_html(arrivals) if arrivals and arrivals.total else ""
     for entry in entries:
         block = (
             '<h2 style="margin: 0; padding-bottom: 0.3em; border-bottom: 2px solid #00533D; '
